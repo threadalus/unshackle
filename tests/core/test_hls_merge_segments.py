@@ -484,9 +484,17 @@ ENCODER = {
 }
 
 
+_ENCODED_CACHE: dict[tuple[str, str, int, bool], bytes] = {}
+_MUXED_VIDEO_FIRST_CACHE: dict[int, bytes] = {}
+
+
 def encoded(path: Path, codec: str, size: str, timescale: int, *, audio: bool = False) -> Path:
     """1 s of 10 fps `codec` video at `size` in fragmented MP4, its video track on `timescale`, after AAC when `audio`."""
     path.parent.mkdir(exist_ok=True)
+    key = (codec, size, timescale, audio)
+    if cached := _ENCODED_CACHE.get(key):
+        path.write_bytes(cached)
+        return path
     subprocess.run(
         [
             *(str(binaries.FFMPEG), "-nostdin", "-v", "error"),
@@ -499,7 +507,53 @@ def encoded(path: Path, codec: str, size: str, timescale: int, *, audio: bool = 
         ],
         check=True,
     )
+    _ENCODED_CACHE[key] = path.read_bytes()
     return path
+
+
+def muxed_video_first(path: Path, timescale: int) -> bytes:
+    """1 s of 10 fps H.264 on `timescale` (trak 0) + 48 kHz AAC (trak 1), cached across tests."""
+    if cached := _MUXED_VIDEO_FIRST_CACHE.get(timescale):
+        return cached
+    subprocess.run(
+        [
+            str(binaries.FFMPEG),
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-x264-params",
+            "keyint=10:min-keyint=10:scenecut=0",
+            "-c:a",
+            "aac",
+            "-video_track_timescale",
+            str(timescale),
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            str(path),
+        ],
+        check=True,
+    )
+    data = path.read_bytes()
+    _MUXED_VIDEO_FIRST_CACHE[timescale] = data
+    return data
 
 
 def frames(path: Path, stream: str = "v:0") -> tuple[str, list[tuple[float, int, int]]]:
@@ -883,44 +937,8 @@ def test_partial_remux_with_out_of_order_track_ids_validates_by_stream_order(
     spans: list[Path] = []
     for i, ts in enumerate((90_000, 10_000)):
         out = store / f"{i}.mp4"
-        subprocess.run(
-            [
-                str(binaries.FFMPEG),
-                "-nostdin",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=160x90:rate=10:duration=1",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=1",
-                "-map",
-                "0:v",
-                "-map",
-                "1:a",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-x264-params",
-                "keyint=10:min-keyint=10:scenecut=0",
-                "-c:a",
-                "aac",
-                "-video_track_timescale",
-                str(ts),
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-                str(out),
-            ],
-            check=True,
-        )
         # Swap track IDs 1 <-> 2 so video (trak 0) has track_id=2 and audio (trak 1) has track_id=1.
-        data = bytearray(out.read_bytes())
+        data = bytearray(muxed_video_first(out, ts))
         for kind, body, _ in walk(bytes(data)):
             if kind == b"tkhd":
                 at = body + (20 if data[body] == 1 else 12)
@@ -955,44 +973,8 @@ def test_partial_remux_falls_back_to_remux_skipped_spans_when_audio_clock_shifts
     spans: list[Path] = []
     for i, ts in enumerate((90_000, 10_000)):
         out = store / f"{i}.mp4"
-        subprocess.run(
-            [
-                str(binaries.FFMPEG),
-                "-nostdin",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=160x90:rate=10:duration=1",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=1",
-                "-map",
-                "0:v",
-                "-map",
-                "1:a",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-x264-params",
-                "keyint=10:min-keyint=10:scenecut=0",
-                "-c:a",
-                "aac",
-                "-video_track_timescale",
-                str(ts),
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-                str(out),
-            ],
-            check=True,
-        )
         # Set both spans' AAC mdhd timescale to 96000 Hz while FFmpeg remux normalizes 48 kHz AAC to 48000 Hz.
-        data = bytearray(out.read_bytes())
+        data = bytearray(muxed_video_first(out, ts))
         raw = bytes(data)
         for kind, body, end in walk(raw):
             if kind != b"trak":

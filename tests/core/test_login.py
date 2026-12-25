@@ -4,15 +4,15 @@ Saves to one cookie file, from any thread or process, merge in turn and replace 
 """
 
 import email.message
-import multiprocessing
 import stat
+import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from http.cookiejar import Cookie, CookieJar, MozillaCookieJar
-from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -233,35 +233,76 @@ def test_a_sign_in_replaces_a_read_only_cookie_file(monkeypatch: pytest.MonkeyPa
     assert stat.S_IMODE(file.stat().st_mode) == 0o444
 
 
-def _save_new_cookies(path: str, prefix: str, start: Barrier) -> None:
-    """In a child process, save SAVES_PER_PROCESS new cookies to ``path`` one by one, as dl or a sign-in does."""
-    cookie_file = Path(path)
-    config.directories.cookies = cookie_file.parent
-    start.wait(30)
-    for i in range(SAVES_PER_PROCESS):
-        jar = _jar(**{f"{prefix}{i}": "v"})
-        if prefix == "dl":
-            login.save_cookies(cookie_file, jar)
-        else:
-            login.save_login_cookies("EXAMPLE", None, jar)
+_COOKIE_WRITER_SCRIPT = """
+import sys
+import time
+from http.cookiejar import CookieJar
+from pathlib import Path
+
+from requests.cookies import create_cookie
+
+from unshackle.core import login
+from unshackle.core.config import config
+
+cookie_file = Path(sys.argv[1])
+prefix = sys.argv[2]
+ready_file = Path(sys.argv[3])
+go_file = Path(sys.argv[4])
+count = int(sys.argv[5])
+config.directories.cookies = cookie_file.parent
+ready_file.write_text("ready", encoding="utf8")
+deadline = time.monotonic() + 30
+while not go_file.exists():
+    if time.monotonic() > deadline:
+        raise TimeoutError("timed out waiting for start barrier")
+    time.sleep(0.005)
+for i in range(count):
+    jar = CookieJar()
+    jar.set_cookie(create_cookie(f"{prefix}{i}", "v", domain=".example.com"))
+    if prefix == "dl":
+        login.save_cookies(cookie_file, jar)
+    else:
+        login.save_login_cookies("EXAMPLE", None, jar)
+"""
 
 
 def test_two_processes_saving_one_cookie_file_keep_every_cookie(tmp_path: Path) -> None:
     file = tmp_path / "EXAMPLE.txt"
     file.write_text(HEADER + _row("seed", "v"), "utf8")
-    spawn = multiprocessing.get_context("spawn")
-    start = spawn.Barrier(2)
-    writers = [spawn.Process(target=_save_new_cookies, args=(str(file), prefix, start)) for prefix in ("dl", "signin")]
+    sync = tmp_path / "sync"
+    sync.mkdir()
+    go_file = sync / "go"
+    ready_files = [sync / f"{prefix}.ready" for prefix in ("dl", "signin")]
+    writers = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _COOKIE_WRITER_SCRIPT,
+                str(file),
+                prefix,
+                str(ready),
+                str(go_file),
+                str(SAVES_PER_PROCESS),
+            ]
+        )
+        for prefix, ready in zip(("dl", "signin"), ready_files, strict=True)
+    ]
     try:
-        for writer in writers:
-            writer.start()
-        for writer in writers:
-            writer.join(60)
+        deadline = time.monotonic() + 30
+        while not all(ready.exists() for ready in ready_files):
+            assert time.monotonic() < deadline, "cookie writer processes did not start in time"
+            assert all(writer.poll() is None for writer in writers), "a cookie writer exited early"
+            time.sleep(0.005)
+        go_file.write_text("go", encoding="utf8")
+        exitcodes = [writer.wait(timeout=60) for writer in writers]
     finally:
         for writer in writers:
-            writer.kill()
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=10)
 
-    assert [writer.exitcode for writer in writers] == [0, 0]
+    assert exitcodes == [0, 0]
     expected = {"seed"} | {f"{prefix}{i}" for prefix in ("dl", "signin") for i in range(SAVES_PER_PROCESS)}
     assert {cookie.name for cookie in login.load_cookie_file(file)} == expected
 

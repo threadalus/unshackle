@@ -7,6 +7,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -374,15 +375,22 @@ FFMPEG = shutil.which("ffmpeg")
 needs_ffmpeg = pytest.mark.skipif(not FFMPEG or not shutil.which("ffprobe"), reason="needs ffmpeg and ffprobe")
 
 
-def has_encoder(name: str) -> bool:
+@cache
+def _encoders() -> str:
     if not FFMPEG:
-        return False
-    encoders = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-    return f" {name} " in encoders
+        return ""
+    return subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+
+
+def has_encoder(name: str) -> bool:
+    return f" {name} " in _encoders()
 
 
 def ffmpeg(*args: str | Path) -> None:
     subprocess.run([FFMPEG, "-v", "error", "-y", "-nostdin", *args], check=True, capture_output=True)
+
+
+_BASE_MP4_CACHE: dict[bool, bytes] = {}
 
 
 def captioned_mp4(tmp_path: Path, hevc: bool, b_frames: bool) -> Path:
@@ -392,25 +400,29 @@ def captioned_mp4(tmp_path: Path, hevc: bool, b_frames: bool) -> Path:
     captions into its own SEI, so the SEI then arrive in decode order, out of presentation order.
     """
     encoder, raw_format = ("libx265", "hevc") if hevc else ("libx264", "h264")
-    params = ["-x265-params", "bframes=0:log-level=error"] if hevc else ["-bf", "0"]
-    raw = tmp_path / f"plain.{raw_format}"
-    source = ["-f", "lavfi", "-i", f"testsrc2=size=160x90:rate={FPS}", "-frames:v", "50", "-pix_fmt", "yuv420p"]
-    ffmpeg(*source, "-c:v", encoder, *params, "-f", raw_format, raw)
-    cc = two_services()
-    out = bytearray()
-    frame = 0
-    for nal in cea708.nal_units(raw.read_bytes()):
-        vcl = (nal[0] >> 1) & 0x3F < 32 if hevc else nal[0] & 0x1F in (1, 5)
-        if vcl:
-            if frame in cc:
-                out += annexb(sei(cc[frame], hevc))
-            frame += 1
-        out += annexb(nal)
-    assert frame == 50
-    injected = tmp_path / f"captioned.{raw_format}"
-    injected.write_bytes(bytes(out))
     mp4 = tmp_path / "captioned.mp4"
-    ffmpeg("-f", raw_format, "-framerate", str(FPS), "-i", injected, "-c", "copy", mp4)
+    if cached := _BASE_MP4_CACHE.get(hevc):
+        mp4.write_bytes(cached)
+    else:
+        params = ["-x265-params", "bframes=0:log-level=error"] if hevc else ["-bf", "0"]
+        raw = tmp_path / f"plain.{raw_format}"
+        source = ["-f", "lavfi", "-i", f"testsrc2=size=160x90:rate={FPS}", "-frames:v", "50", "-pix_fmt", "yuv420p"]
+        ffmpeg(*source, "-c:v", encoder, *params, "-f", raw_format, raw)
+        cc = two_services()
+        out = bytearray()
+        frame = 0
+        for nal in cea708.nal_units(raw.read_bytes()):
+            vcl = (nal[0] >> 1) & 0x3F < 32 if hevc else nal[0] & 0x1F in (1, 5)
+            if vcl:
+                if frame in cc:
+                    out += annexb(sei(cc[frame], hevc))
+                frame += 1
+            out += annexb(nal)
+        assert frame == 50
+        injected = tmp_path / f"captioned.{raw_format}"
+        injected.write_bytes(bytes(out))
+        ffmpeg("-f", raw_format, "-framerate", str(FPS), "-i", injected, "-c", "copy", mp4)
+        _BASE_MP4_CACHE[hevc] = mp4.read_bytes()
     if not b_frames:
         return mp4
     reordered = tmp_path / "reordered.mp4"

@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,9 @@ class Receiver:
         self.requests: list[dict[str, Any]] = []
         self.status = 200
         self.delay = 0.0
+        self.hold: threading.Event | None = None
+        self.arrived = threading.Event()
+        self.body_hold = threading.Event()
         self.location = ""
         self.body_length = 0
         receiver = self
@@ -40,7 +44,11 @@ class Receiver:
                 receiver.requests.append(
                     {"path": self.path, "headers": dict(self.headers), "json": json.loads(body or b"null")}
                 )
-                time.sleep(receiver.delay)
+                receiver.arrived.set()
+                if receiver.hold is not None:
+                    receiver.hold.wait(5)
+                elif receiver.delay:
+                    time.sleep(receiver.delay)
                 try:
                     self.send_response(receiver.status)
                     if receiver.location:
@@ -48,7 +56,7 @@ class Receiver:
                     self.send_header("Content-Length", str(receiver.body_length))
                     self.end_headers()
                     if receiver.body_length:
-                        time.sleep(2)  # promise a body that never comes
+                        receiver.body_hold.wait(2)  # promise a body that never comes
                 except OSError:
                     pass  # the client timed out and left
 
@@ -63,6 +71,9 @@ class Receiver:
         self.thread.start()
 
     def close(self) -> None:
+        if self.hold is not None:
+            self.hold.set()
+        self.body_hold.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -375,9 +386,12 @@ def test_timeout_logs_a_redacted_warning(
     receiver: Receiver, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(notifications, "TIMEOUT", 0.2)
-    receiver.delay = 1.0
-    with caplog.at_level(logging.WARNING, logger="notifications"):
-        assert notifications.deliver("telegram", channel_settings(receiver.url)["telegram"], "done", "x") is False
+    receiver.hold = threading.Event()
+    try:
+        with caplog.at_level(logging.WARNING, logger="notifications"):
+            assert notifications.deliver("telegram", channel_settings(receiver.url)["telegram"], "done", "x") is False
+    finally:
+        receiver.hold.set()
     assert "Timeout" in caplog.text
     assert TOKEN not in caplog.text and "SuperSecretBotToken" not in caplog.text
 
@@ -424,21 +438,30 @@ def test_exit_waits_for_alerts_up_to_one_shared_deadline(receiver: Receiver) -> 
     notifications.wait_for_alerts(5)
     assert not fast.is_alive() and len(receiver.requests) == 1
 
-    receiver.delay = 3
+    receiver.delay = 0.0
+    receiver.hold = threading.Event()
     [slow] = notifications.notify("done", "x", {"webhook": {"url": receiver.url}})
-    started = time.monotonic()
-    notifications.wait_for_alerts(0.2)
-    assert time.monotonic() - started < 1
-    slow.join(15)
+    try:
+        started = time.monotonic()
+        notifications.wait_for_alerts(0.2)
+        assert time.monotonic() - started < 1
+        assert slow.is_alive()
+    finally:
+        receiver.hold.set()
+        slow.join(15)
 
 
 def test_notify_does_not_block_on_a_slow_channel(receiver: Receiver) -> None:
-    receiver.delay = 1.0
+    receiver.hold = threading.Event()
     started = time.monotonic()
     threads = notifications.notify("done", "x", {"webhook": {"url": receiver.url}})
-    assert time.monotonic() - started < 0.5
-    for thread in threads:
-        thread.join(15)
+    try:
+        assert time.monotonic() - started < 0.5
+        assert receiver.arrived.wait(5)
+    finally:
+        receiver.hold.set()
+        for thread in threads:
+            thread.join(15)
     assert len(receiver.requests) == 1
 
 
@@ -513,11 +536,13 @@ async def test_serve_job_notifies_its_terminal_state(fails: bool, monkeypatch: p
     job = manager.create_job("EX", "title-1")
     worker = asyncio.create_task(manager.download_worker("w"))
     for _ in range(200):
-        if job.status in dm.TERMINAL_STATUSES:
+        if job.status in dm.TERMINAL_STATUSES and job.job_id not in manager._active_downloads:
             break
         await asyncio.sleep(0.01)
     manager._shutdown_event.set()
-    await asyncio.wait_for(worker, 5)
+    worker.cancel()
+    with suppress(asyncio.CancelledError):
+        await asyncio.wait_for(worker, 5)
 
     if fails:
         assert calls == [("EX", (), "boom with password=***", "title-1")]

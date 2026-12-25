@@ -11,7 +11,6 @@ import asyncio
 import importlib
 import io
 import logging
-import multiprocessing
 import os
 import signal
 import subprocess
@@ -96,6 +95,7 @@ def temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "temp"
     root.mkdir()
     monkeypatch.setattr(config.directories, "temp", root)
+    monkeypatch.setattr("unshackle.core.temp.SLOT_POLL", 0.01)
     return root
 
 
@@ -288,30 +288,42 @@ def test_a_holder_of_a_lower_limit_holds_back_the_old_limit(temp_root: Path) -> 
         assert not waits_for_slot("mux", 4)
 
 
-def hold_slot_in_job(temp_dir: str, limit: int, log: str) -> None:
-    """One serve job process: hold a mux slot from its own task dir and record when."""
-    config.directories.temp = Path(temp_dir)
-    with processing_slot("mux", limit):
-        start = time.time()
-        time.sleep(0.3)
-        end = time.time()
-    Path(log).write_text(f"{start} {end}")
+SLOT_HOLDER_SCRIPT = """
+import sys
+import time
+from pathlib import Path
+
+from unshackle.core import temp as temp_module
+from unshackle.core.config import config
+
+temp_module.SLOT_POLL = 0.01
+config.directories.temp = Path(sys.argv[1])
+with temp_module.processing_slot("mux", int(sys.argv[2])):
+    start = time.time()
+    time.sleep(0.3)
+    end = time.time()
+Path(sys.argv[3]).write_text(f"{start} {end}")
+"""
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="spawned children re-import the test package")
 def test_slots_cap_separate_job_processes(temp_root: Path, tmp_path: Path) -> None:
     limit, jobs = 2, 5
-    spawn = multiprocessing.get_context("spawn")
     logs = [tmp_path / f"job{i}.log" for i in range(jobs)]
     processes = [
-        spawn.Process(target=hold_slot_in_job, args=(str(temp_root / f"task_job{i}"), limit, str(log)))
+        subprocess.Popen(
+            [sys.executable, "-c", SLOT_HOLDER_SCRIPT, str(temp_root / f"task_job{i}"), str(limit), str(log)]
+        )
         for i, log in enumerate(logs)
     ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(60)
-        assert process.exitcode == 0
+    try:
+        for process in processes:
+            assert process.wait(timeout=60) == 0
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
 
     spans = [tuple(map(float, log.read_text().split())) for log in logs]
     edges = sorted([(start, 1) for start, _ in spans] + [(end, -1) for _, end in spans])
@@ -326,16 +338,17 @@ def test_slots_cap_separate_job_processes(temp_root: Path, tmp_path: Path) -> No
 def test_the_next_claim_removes_the_waiter_file_of_a_killed_job(temp_root: Path, tmp_path: Path) -> None:
     slots = temp_root / "slots"
     with processing_slot("mux", 1):
-        job = multiprocessing.get_context("spawn").Process(
-            target=hold_slot_in_job, args=(str(temp_root / "task_job"), 1, str(tmp_path / "job.log"))
+        job = subprocess.Popen(
+            [sys.executable, "-c", SLOT_HOLDER_SCRIPT, str(temp_root / "task_job"), "1", str(tmp_path / "job.log")]
         )
-        job.start()
-        deadline = time.monotonic() + 30
-        while not list(slots.glob(f"mux-want-1-{job.pid}-*.lock")):
-            assert time.monotonic() < deadline, "the job never waited for the slot"
-            time.sleep(0.05)
-        job.kill()
-        job.join(10)
+        try:
+            deadline = time.monotonic() + 30
+            while not list(slots.glob(f"mux-want-1-{job.pid}-*.lock")):
+                assert time.monotonic() < deadline, "the job never waited for the slot"
+                time.sleep(0.01)
+        finally:
+            job.kill()
+            job.wait(timeout=10)
     with processing_slot("mux", 1):
         pass
     assert list(slots.glob("mux-want-*.lock")) == []
@@ -529,10 +542,10 @@ async def start_fake_worker(
     job = manager.create_job("EXAMPLE", "t")
     job.status = JobStatus.DOWNLOADING
     run = asyncio.create_task(manager.run_download_async(job))
-    for _ in range(200):
+    for _ in range(1000):
         if pid_file.exists() and pid_file.read_text():
             break
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
     return manager, job, run, int(pid_file.read_text())
 
 
@@ -603,10 +616,10 @@ async def test_shutdown_stops_a_native_tool_that_ignores_sigterm(
 
 
 async def dies(pid: int) -> bool:
-    for _ in range(40):
+    for _ in range(200):
         if not alive(pid):
             return True
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
     return False
 
 

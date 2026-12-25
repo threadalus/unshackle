@@ -39,8 +39,14 @@ CONTENT_KEYS = {KID_A: KEYS["k1"].hex(), KID_B: KEYS["k2"].hex()}
 BENTO4 = shutil.which("mp4encrypt") and binaries.Mp4decrypt
 
 
+_ENCODE_CACHE: dict[str, tuple[bytes, tuple[bytes, ...]]] = {}
+_MUXED_CACHE: tuple[bytes, tuple[bytes, ...]] | None = None
+
+
 def encode(out: Path, profile: str) -> tuple[bytes, list[bytes]]:
     """The init segment and two 1 s fragments of 2 s of 10 fps H.264 in `profile`, from FFmpeg's HLS muxer."""
+    if cached := _ENCODE_CACHE.get(profile):
+        return cached[0], list(cached[1])
     out.mkdir()
     subprocess.run(
         [
@@ -53,11 +59,16 @@ def encode(out: Path, profile: str) -> tuple[bytes, list[bytes]]:
         ],
         check=True,
     )
-    return (out / "init.mp4").read_bytes(), [(out / f"{i}.m4s").read_bytes() for i in range(2)]
+    result = ((out / "init.mp4").read_bytes(), tuple((out / f"{i}.m4s").read_bytes() for i in range(2)))
+    _ENCODE_CACHE[profile] = result
+    return result[0], list(result[1])
 
 
 def muxed(out: Path) -> tuple[bytes, list[bytes]]:
     """The init segment and two 1 s fragments of AAC audio on track 1 and 10 fps H.264 on track 2."""
+    global _MUXED_CACHE
+    if _MUXED_CACHE is not None:
+        return _MUXED_CACHE[0], list(_MUXED_CACHE[1])
     out.mkdir()
     subprocess.run(
         [
@@ -71,7 +82,8 @@ def muxed(out: Path) -> tuple[bytes, list[bytes]]:
         ],
         check=True,
     )
-    return (out / "init.mp4").read_bytes(), [(out / f"{i}.m4s").read_bytes() for i in range(2)]
+    _MUXED_CACHE = ((out / "init.mp4").read_bytes(), tuple((out / f"{i}.m4s").read_bytes() for i in range(2)))
+    return _MUXED_CACHE[0], list(_MUXED_CACHE[1])
 
 
 def patched(data: bytes, kind: bytes, at: int, value: int, nth: int = 0) -> bytes:

@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -58,10 +59,10 @@ def _child_environ(monkeypatch, tmp_path: Path, entry: dict, overrides: tuple[st
     monkeypatch.setattr(config, "post_scripts", [{"command": configured, "wait": True, **entry}])
     context = {"title": "Show", "season": "1", "filepath": "/out/Show.mkv"}
     dispatch("success", "file", context, (command,) if overrides else ())
-    for _ in range(100):  # --postscript entries never wait, so give the child a moment to write
+    for _ in range(1000):  # --postscript entries never wait, so give the child a moment to write
         if out.exists() and out.stat().st_size:
             break
-        time.sleep(0.05)
+        time.sleep(0.005)
     return json.loads(out.read_text(encoding="utf-8"))
 
 
@@ -155,6 +156,7 @@ def test_pass_env_config(monkeypatch, caplog, raw, expected, warns):
 
 
 def test_hanging_waited_script_is_stopped_and_the_run_continues(monkeypatch, tmp_path, caplog, events):
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.1)
     command = _py(tmp_path, "hang", "import time\ntime.sleep(60)\n") + " --token=SECRET-IN-ARGS"
     monkeypatch.setattr(config, "post_scripts", [{"command": command, "wait": True, "timeout": 0.5}])
     start = time.monotonic()
@@ -168,38 +170,74 @@ def test_hanging_waited_script_is_stopped_and_the_run_continues(monkeypatch, tmp
     assert events[1][1]["timeout"] == 0.5
 
 
+def _wait_ready_after_popen(monkeypatch, ready: Path, message: str) -> None:
+    real_popen = ps.subprocess.Popen
+
+    def wait_for_ready(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline, message
+            time.sleep(0.005)
+        return proc
+
+    monkeypatch.setattr(ps.subprocess, "Popen", wait_for_ready)
+
+
 @posix_only
 @pytest.mark.parametrize("ignores_sigterm", [False, True])
 def test_timeout_kills_the_whole_process_group(monkeypatch, tmp_path, ignores_sigterm):
-    monkeypatch.setattr(ps, "KILL_GRACE", 0.3)
-    ready, survived = tmp_path / "ready", tmp_path / "survived"
-    lifetime = 4  # seconds the grandchild lives past `ready`: longer than the timeout, so only a kill stops it
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.1)
+    ready, ready_tmp, survived = tmp_path / "ready", tmp_path / "ready.tmp", tmp_path / "survived"
     ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignores_sigterm else ""
     grandchild = (
-        f"import signal, time; {ignore}open({str(ready)!r}, 'w').close(); "
-        f"time.sleep({lifetime}); open({str(survived)!r}, 'w').close()"
+        f"import os, signal, time; {ignore}"
+        f"open({str(ready_tmp)!r}, 'w').write(str(os.getpid())); "
+        f"os.replace({str(ready_tmp)!r}, {str(ready)!r}); "
+        f"time.sleep(60); open({str(survived)!r}, 'w').close()"
     )
     parent = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(60)\n"
+    _wait_ready_after_popen(monkeypatch, ready, "the grandchild never started, so the test proves nothing")
     monkeypatch.setattr(
-        config, "post_scripts", [{"command": _py(tmp_path, "parent", parent), "wait": True, "timeout": 3}]
+        config, "post_scripts", [{"command": _py(tmp_path, "parent", parent), "wait": True, "timeout": 0.1}]
     )
     dispatch("success", "file", {})
     assert ready.exists(), "the grandchild never started, so the test proves nothing"
-    time.sleep(max(0.0, ready.stat().st_mtime + lifetime + 0.5 - time.time()))
-    assert not survived.exists(), "a process the script started outlived the timeout"
+    pid = int(ready.read_text(encoding="utf-8").strip())
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("a process the script started outlived the timeout")
+        assert not survived.exists(), "a process the script started outlived the timeout"
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 @posix_only
 def test_a_script_that_ignores_sigterm_is_killed(monkeypatch, tmp_path, caplog):
-    monkeypatch.setattr(ps, "KILL_GRACE", 0.3)
-    stubborn = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n"
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.1)
+    ready = tmp_path / "ready"
+    stubborn = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    _wait_ready_after_popen(monkeypatch, ready, "the stubborn script never installed SIG_IGN")
     monkeypatch.setattr(
-        config, "post_scripts", [{"command": _py(tmp_path, "stubborn", stubborn), "wait": True, "timeout": 1}]
+        config, "post_scripts", [{"command": _py(tmp_path, "stubborn", stubborn), "wait": True, "timeout": 0.1}]
     )
     start = time.monotonic()
     dispatch("success", "file", {})
     assert time.monotonic() - start < 10
-    assert "exceeded its 1s timeout" in caplog.text
+    assert "exceeded its 0.1s timeout" in caplog.text
 
 
 @posix_only
@@ -241,6 +279,7 @@ def test_timeout_zero_or_null_disables_it(monkeypatch, tmp_path, caplog, events,
 
 
 def test_the_default_timeout_applies_when_none_is_set(monkeypatch, tmp_path, events):
+    monkeypatch.setattr(ps, "KILL_GRACE", 0.1)
     monkeypatch.setattr(ps, "DEFAULT_TIMEOUT", 0.3)
     command = _py(tmp_path, "hang", "import time\ntime.sleep(60)\n")
     monkeypatch.setattr(config, "post_scripts", [{"command": command, "wait": True}])

@@ -33,10 +33,10 @@ def test_request_input_blocks_until_submit() -> None:
 
     t = threading.Thread(target=worker)
     t.start()
-    for _ in range(50):
+    for _ in range(200):
         if bridge.get_pending_prompt() == "OTP?":
             break
-        time.sleep(0.02)
+        time.sleep(0.005)
     assert bridge.status is AuthStatus.PENDING_INPUT
     assert bridge.get_pending_prompt() == "OTP?"
 
@@ -50,7 +50,7 @@ def test_request_input_blocks_until_submit() -> None:
 def test_request_input_times_out() -> None:
     bridge = InputBridge()
     with pytest.raises(TimeoutError, match="No client response"):
-        bridge.request_input("hello", timeout=0.6)
+        bridge.request_input("hello", timeout=0.05)
     assert bridge.status is AuthStatus.AUTHENTICATING
     assert bridge.get_authentication_observation() == AuthenticationObservation(AuthenticationState.TIMED_OUT)
 
@@ -92,10 +92,10 @@ def test_cancel_unblocks_pending_request() -> None:
 
     t = threading.Thread(target=worker)
     t.start()
-    for _ in range(50):
+    for _ in range(200):
         if bridge.status is AuthStatus.PENDING_INPUT:
             break
-        time.sleep(0.02)
+        time.sleep(0.005)
 
     bridge.cancel()
     t.join(timeout=2)
@@ -359,11 +359,11 @@ async def poll_until(condition) -> dict:
     """The first prompt route reply that *condition* accepts."""
     from unshackle.core.api import handlers
 
-    for _ in range(250):
+    for _ in range(1000):
         reply = loads((await handlers.session_prompt_get_handler("session-a")).text)
         if condition(reply):
             return reply
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.005)
     raise AssertionError("the prompt route never gave the reply")
 
 

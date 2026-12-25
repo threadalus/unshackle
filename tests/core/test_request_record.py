@@ -432,8 +432,15 @@ def serve_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from aiohttp import web
     from click.testing import CliRunner
 
+    from unshackle.commands import serve as serve_module
     from unshackle.commands.serve import serve
 
+    real_setup_routes = serve_module.setup_routes
+    monkeypatch.setattr(
+        serve_module,
+        "setup_routes",
+        lambda *args, **kwargs: real_setup_routes(*args, **{**kwargs, "docs": False}),
+    )
     monkeypatch.setattr(web, "run_app", lambda *a, **kw: None)
     monkeypatch.setattr(config, "serve", {})
     assert CliRunner().invoke(serve, ["--api-only", "--no-key"]).exit_code == 0

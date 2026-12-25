@@ -404,12 +404,14 @@ def test_remote_login_classifies_transport_failure_and_cancellation(
 
 @pytest.mark.parametrize("terminal", ["timed_out", "cancelled"])
 def test_remote_login_preserves_its_session_bridges_terminal_result(monkeypatch, terminal):
+    from unshackle.core import remote_channel
     from unshackle.core.api.input_bridge import InputBridge
     from unshackle.core.authentication import AuthenticationObservation, AuthenticationState
 
     bridge = InputBridge()
     waiting = AuthenticationObservation(AuthenticationState.WAITING, method="pairing")
     bridge.set_authentication_observation(waiting)
+    monkeypatch.setattr(remote_channel, "AUTH_POLL_INTERVAL", 0)
     monkeypatch.setattr(remote_service.RemoteService, "local_cdm", None)
 
     if terminal == "timed_out":

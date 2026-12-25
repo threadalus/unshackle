@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import m3u8
@@ -443,17 +443,24 @@ def frame_hashes(path: Path, *pre: str) -> list[tuple[str, str]]:
     return [(fields[0].strip(), fields[-1].strip()) for fields in lines]
 
 
-def frame_counts(path: Path) -> dict[str, int]:
-    """The frames FFprobe decodes per stream type."""
-    assert binaries.FFProbe
-    run = subprocess.run(
-        [binaries.FFProbe, "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,nb_read_frames"]
-        + ["-of", "csv=p=0", str(path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return {kind: int(count) for kind, count in (line.split(",") for line in run.stdout.split())}
+def inspect_media(path: Path, *pre: str) -> tuple[str, list[tuple[str, str]], dict[str, int]]:
+    """Decode `path` once with FFmpeg framemd5: return (errors, frame_hashes, frame_counts)."""
+    run = ffmpeg("-v", "error", *pre, "-i", path, "-f", "framemd5", "-")
+    errors = run.stderr.strip() or ("" if run.returncode == 0 else f"exit {run.returncode}")
+    media_types: dict[str, str] = {}
+    hashes: list[tuple[str, str]] = []
+    counts: dict[str, int] = {}
+    for line in run.stdout.splitlines():
+        if line.startswith("#media_type "):
+            stream_idx, kind = line.removeprefix("#media_type ").split(":", 1)
+            media_types[stream_idx.strip()] = kind.strip()
+        elif line and not line.startswith("#"):
+            fields = line.split(",")
+            stream_idx = fields[0].strip()
+            hashes.append((stream_idx, fields[-1].strip()))
+            kind = media_types[stream_idx]
+            counts[kind] = counts.get(kind, 0) + 1
+    return errors, hashes, counts
 
 
 SINE = ("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3")
@@ -552,11 +559,32 @@ CODECS = {
 }
 
 
+@pytest.fixture(scope="module")
+def clear_media(
+    tmp_path_factory: pytest.TempPathFactory, media: dict[str, list[bytes]]
+) -> Mapping[str, tuple[tuple[tuple[str, str], ...], Mapping[str, int]]]:
+    """Decoded frame hashes and stream counts of each clear fixture, computed once per module."""
+    root = tmp_path_factory.mktemp("sample_aes_clear")
+    out: dict[str, tuple[tuple[tuple[str, str], ...], Mapping[str, int]]] = {}
+    for name, segments in media.items():
+        path = root / name
+        path.write_bytes(without_id3(b"".join(segments)))
+        errors, hashes, counts = inspect_media(path)
+        assert errors == ""
+        out[name] = (tuple(hashes), MappingProxyType(counts))
+    return MappingProxyType(out)
+
+
 @needs_ffmpeg
 @pytest.mark.parametrize("plan", PLANS, ids=list(PLANS))
 @pytest.mark.parametrize("name", CODECS, ids=list(CODECS))
 def test_download_track_decrypts_real_media_to_the_clear_frames(
-    server: Any, tmp_path: Path, media: dict[str, list[bytes]], name: str, plan: str
+    server: Any,
+    tmp_path: Path,
+    media: dict[str, list[bytes]],
+    clear_media: Mapping[str, tuple[tuple[tuple[str, str], ...], Mapping[str, int]]],
+    name: str,
+    plan: str,
 ) -> None:
     clear = media[name]
     encrypted = encrypt_segments(name, clear, PLANS[plan])
@@ -588,21 +616,24 @@ def test_download_track_decrypts_real_media_to_the_clear_frames(
         assert output == b"".join(clear)
     # FFmpeg reports errors at an ID3 tag inside an elementary audio stream, so packed audio decodes without them
     paths = {}
-    for label, data in (("output", output), ("clear", b"".join(clear)), ("encrypted", b"".join(encrypted))):
+    for label, data in (("output", output), ("encrypted", b"".join(encrypted))):
         paths[label] = tmp_path / f"{label}{suffix}"
         paths[label].write_bytes(without_id3(data))
-    assert decode_errors(paths["output"]) == ""
+    errors, hashes, counts = inspect_media(paths["output"])
+    clear_hashes, clear_counts = clear_media[name]
+    assert errors == ""
     assert decode_errors(paths["encrypted"]) != ""
-    assert frame_hashes(paths["output"]) == frame_hashes(paths["clear"])
-    counts = frame_counts(paths["output"])
-    assert counts == frame_counts(paths["clear"])
+    assert tuple(hashes) == clear_hashes
+    assert counts == dict(clear_counts)
     assert counts.get("video", 75) == 75  # 3 s at 25 fps
     assert counts["audio"] >= 90  # about 3 s of 1024- or 1536-sample frames at 48 kHz
 
 
 @needs_ffmpeg
 def test_ffmpeg_hls_sample_aes_reads_the_encrypted_fixture_to_the_clear_frames(
-    tmp_path: Path, media: dict[str, list[bytes]]
+    tmp_path: Path,
+    media: dict[str, list[bytes]],
+    clear_media: Mapping[str, tuple[tuple[tuple[str, str], ...], Mapping[str, int]]],
 ) -> None:
     """FFmpeg's own SAMPLE-AES decrypter agrees with the encryptor of these tests.
 
@@ -617,10 +648,9 @@ def test_ffmpeg_hls_sample_aes_reads_the_encrypted_fixture_to_the_clear_frames(
     for key, value in KEYS.items():
         (tmp_path / key).write_bytes(value)
     (tmp_path / "media.m3u8").write_text(playlist("h264-aac.ts", plan))
-    (tmp_path / "clear.ts").write_bytes(b"".join(clear))
 
     theirs = frame_hashes(tmp_path / "media.m3u8", "-allowed_extensions", "ALL")
-    ours = frame_hashes(tmp_path / "clear.ts")
+    ours, _ = clear_media["h264-aac.ts"]
 
     assert len(theirs) == len(ours)
     last_video = [n for n, (stream, _) in enumerate(ours) if stream == "0"][-2:]

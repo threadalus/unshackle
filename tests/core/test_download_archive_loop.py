@@ -111,6 +111,7 @@ def run(monkeypatch, tmp_path):
         lambda self, *a, folder=False, **k: "Example" if folder else f"Example.S01E{self.number:02}",
     )
     monkeypatch.setattr(module, "dispatch", lambda *a, **k: None)
+    monkeypatch.setattr(module.console, "print_exception", lambda *a, **k: None)
     downloads = []
     muxes = []
 

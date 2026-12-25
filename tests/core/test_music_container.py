@@ -24,8 +24,14 @@ from unshackle.core.tracks import Audio
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="requires ffmpeg")
 
+_ENCODED_CACHE: dict[tuple[str, tuple[str, ...]], bytes] = {}
+
 
 def encode(path: Path, encoder: str, *extra_args: str) -> Path:
+    key = (encoder, extra_args)
+    if cached := _ENCODED_CACHE.get(key):
+        path.write_bytes(cached)
+        return path
     ffmpeg(
         [
             "ffmpeg",
@@ -48,6 +54,7 @@ def encode(path: Path, encoder: str, *extra_args: str) -> Path:
             str(path),
         ]
     )
+    _ENCODED_CACHE[key] = path.read_bytes()
     return path
 
 

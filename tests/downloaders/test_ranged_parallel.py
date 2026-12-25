@@ -218,9 +218,6 @@ def test_permanent_status_unwraps_causes():
     assert dl.permanent_status(wrapped) == 404
 
 
-BIG = bytes((i * 13 + 7) % 256 for i in range(8 * 1024 * 1024))
-
-
 _REAL_SPLIT = dl.split_ranges
 
 

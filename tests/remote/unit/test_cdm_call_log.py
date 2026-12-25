@@ -79,6 +79,15 @@ def serve_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> web.Applicatio
     from pyplayready.remote import serve as pyplayready_serve
     from pywidevine import serve as pywidevine_serve
 
+    from unshackle.commands import serve as serve_module
+
+    real_setup_routes = serve_module.setup_routes
+    monkeypatch.setattr(
+        serve_module,
+        "setup_routes",
+        lambda *args, **kwargs: real_setup_routes(*args, **{**kwargs, "docs": False}),
+    )
+
     (tmp_path / "chrome_l3.wvd").touch()
     (tmp_path / "sl2000.prd").touch()
     monkeypatch.setattr(config.directories, "wvds", tmp_path)
