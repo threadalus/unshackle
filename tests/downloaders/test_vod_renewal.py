@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import threading
+import time
 from concurrent.futures import ALL_COMPLETED, wait
 from copy import deepcopy
 from functools import partial
@@ -52,6 +53,7 @@ class _Handler(BaseHTTPRequestHandler):
             server.requests.append((parts.path, token))
         body = server.answer(parts.path, token)
         if isinstance(body, int):
+            time.sleep(0.2)  # the segments before an expired one land first, also with a busy runner
             self.send_response(body)
             self.send_header("Content-Length", "0")
             self.end_headers()
